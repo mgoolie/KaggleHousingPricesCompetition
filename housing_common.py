@@ -1,3 +1,6 @@
+from binascii import b2a_hex
+from typing import Any
+
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
@@ -213,6 +216,7 @@ def evaluate_model(estimator, X, y, *, run_id, cv_seed, cv):
         cv=cv,
         scoring="neg_mean_absolute_error",
         error_score="raise",
+        n_jobs=5,
     )
 
     return pd.DataFrame({
@@ -258,3 +262,176 @@ def compare_tuning_results(baseline_results, tune_results, column_title ="parame
         comparison_result[column_title] = parameter_value
         display(comparison_result)
         print(f"{column_title}:{parameter_value} - Fold Mean Difference (Tune: ${run["mae"].mean():,.4f} - Baseline: ${baseline_results["mae"].mean():,.4f}):  ${comparison_result["mae_change"].mean():,.4f}")
+
+def run_data_shuffles(model:Pipeline, X:pd.DataFrame, y:pd.DataFrame, cross_validations: dict, results: dict, maes: list, params: dict | None, run_id: str,
+                      verbose: bool = True) -> Pipeline:
+    """Run the data shuffles"""
+
+    candidate = clone(model)
+    if params is not None:
+        candidate = candidate.set_params(**params)
+
+    for seed, cv in cross_validations.items():
+        results[seed] = evaluate_model(candidate, X, y, run_id=f"{run_id}_{seed}", cv_seed=seed, cv=cv)
+
+    for seed, result in results.items():
+        mae = result["mae"].mean()
+        maes.append(float(mae))
+        if verbose:
+            display(result)
+            print(f"Random State: {seed} | Mean MAE: ${mae:,.4f}")
+    if verbose:
+        print(f"Mean MAE across all shuffles: ${(sum(maes) / len(maes)):,.4f}")
+    return candidate
+
+# def compare_shuffles(shuffle_a_results:dict, shuffle_b_results:dict, a_name:str="Results A", b_name:str="Results B",verbose:bool=True) -> tuple[dict, list] | None:
+#     """Compare the results of the shuffles"""
+#
+#     compare_maes_dict = {}
+#     a_maes_list = []
+#     b_maes_list = []
+#     a_id = ""
+#     b_id = ""
+#     compare_maes_list = []
+#
+#     for a, b in zip(shuffle_a_results.values(), shuffle_b_results.values()):
+#         merged =a.merge(b, on=["cv_seed","fold"], how="inner", suffixes=("_a", "_b"))
+#         merged["mae_change"] = merged["mae_a"] - merged["mae_b"]
+#         compare_maes_dict[merged["cv_seed"][0]] = merged
+#         a_maes_list.append(merged["mae_a"].mean())
+#         b_maes_list.append(merged["mae_b"].mean())
+#         compare_maes_list.append(float(merged["mae_change"].mean()))
+#         if verbose:
+#             display(merged)
+#             print(f"{merged["run_id_a"][0]} Mean MAE: ${merged['mae_a'].mean():,.4f}")
+#             print(f"{merged["run_id_b"][0]} Mean MAE: ${merged['mae_b'].mean():,.4f}")
+#             print(f"Mean MAE Change : ${merged['mae_change'].mean():,.4f}")
+#     if verbose:
+#         print("\n")
+#         print(f"{a_name} Mean MAE across all shuffles: ${sum(a_maes_list)/len(a_maes_list):,.4f}")
+#         print(f"{b_name} Mean MAE across all shuffles: ${sum(b_maes_list) / len(b_maes_list):,.4f}")
+#         print(f"Mean MAE Change Across All Shuffles: ${(sum(compare_maes_list) / len(compare_maes_list)):,.4f}")
+#         return None
+#     return compare_maes_dict,compare_maes_list
+
+def compare_shuffles(
+    shuffle_a_results: dict,
+    shuffle_b_results: dict,
+    a_name: str = "Results A",
+    b_name: str = "Results B",
+    verbose: bool = True,
+) -> tuple[dict, list[float]]:
+    """Compare matched CV folds. A negative MAE change favors A."""
+    if not shuffle_a_results or shuffle_a_results.keys() != shuffle_b_results.keys():
+        raise ValueError("Both runs must contain the same nonempty set of CV seeds.")
+
+    comparisons = {}
+    mean_changes = []
+
+    for seed, a in shuffle_a_results.items():
+        b = shuffle_b_results[seed]
+        merged = a.merge(
+            b,
+            on=["cv_seed", "fold"],
+            how="outer",
+            suffixes=("_a", "_b"),
+            validate="one_to_one",
+            indicator=True,
+        )
+
+        if merged.empty or not (
+            merged["_merge"].eq("both") & merged["cv_seed"].eq(seed)
+        ).all():
+            raise ValueError(f"CV seed {seed} must have matching fold rows in both runs.")
+
+        merged = merged.drop(columns="_merge")
+        merged["mae_change"] = merged["mae_a"] - merged["mae_b"]
+        comparisons[seed] = merged
+        mean_change = float(merged["mae_change"].mean())
+        mean_changes.append(mean_change)
+
+        if verbose:
+            display(merged)
+            print(f"{a_name} | {merged["run_id_a"][0]} Mean MAE: ${merged['mae_a'].mean():,.4f}")
+            print(f"{b_name} | {merged["run_id_b"][0]} Mean MAE: ${merged['mae_b'].mean():,.4f}")
+            print(f"Seed {seed} | Mean MAE change ({a_name} − {b_name}): {mean_change:+,.4f}")
+
+    if verbose:
+        mean_a = sum(table["mae_a"].mean() for table in comparisons.values()) / len(comparisons)
+        mean_b = sum(table["mae_b"].mean() for table in comparisons.values()) / len(comparisons)
+        mean_change = sum(mean_changes) / len(mean_changes)
+        print(f"\n{a_name} mean MAE across all shuffles: ${mean_a:,.4f}")
+        print(f"{b_name} mean MAE across all shuffles: ${mean_b:,.4f}")
+        print(f"Mean MAE change ({a_name} − {b_name}): {mean_change:+,.4f} dollars")
+
+    return comparisons, mean_changes
+
+def model_without_feature(model, features):
+    """Remove feature from model"""
+
+    candidate = clone(model)
+    preprocessor = candidate.named_steps["preprocessing"]
+
+    if isinstance(features, str):
+        features = [features]
+
+    # Deduplicate while preserving the requested order.
+    dropped_columns = dict.fromkeys(features)
+    if not dropped_columns:
+        return candidate
+
+    updated_transformers = []
+
+    for name, transformer, columns in preprocessor.transformers:
+        if name == "drop_feature":
+            # Preserve any removals already applied by this helper.
+            dropped_columns.update(dict.fromkeys(columns))
+            continue
+
+        keep_indices = [
+            i for i, column in enumerate(columns)
+            if column not in dropped_columns
+        ]
+        if not keep_indices:
+            continue
+
+        kept_columns = [columns[i] for i in keep_indices]
+
+        if name == "ordinal" and len(kept_columns) != len(columns):
+            encoder = transformer.named_steps["ordinal_encoder"]
+            if not isinstance(encoder.categories, str):
+                encoder.set_params(
+                    categories=[encoder.categories[i] for i in keep_indices]
+                )
+
+        updated_transformers.append((name, transformer, kept_columns))
+
+    # Keep removed columns out of remainder="passthrough".
+    updated_transformers.append(("drop_feature", "drop", list(dropped_columns)))
+    preprocessor.set_params(transformers=updated_transformers)
+    return candidate
+
+def tune_feature(model, X, y, run_id_base, cross_validations, feature_to_remove:list[Any]):
+    """Tune a model without feature"""
+    results = {}
+    candidate = model_without_feature(model, feature_to_remove)
+    for seed, cv in cross_validations.items():
+        results[seed] = evaluate_model(candidate, X, y, run_id=f"{run_id_base}_{feature_to_remove}", cv_seed=seed, cv=cv)
+    return results
+
+def compare_feature_tuning_results(baseline_results, tune_results, column_title ="parameter", verbose=True) -> list[Any]:
+    """Compare tuning results without feature"""
+    tune_maes = []
+    for bl ,t in zip(baseline_results.values(), tune_results.values()):
+    #for parameter_value, run in tune_results.items():
+        comparison_result = compare_cv_results(bl, t)
+        comparison_result[column_title] = column_title
+        if verbose:
+            display(comparison_result)
+        mae_change = comparison_result["mae_change"].mean()
+        tune_maes.append(float(mae_change))
+        if verbose:
+            print(f"{column_title} - Fold Mean Difference (Tune: ${t["mae"].mean():,.4f} - Baseline: ${bl["mae"].mean():,.4f}):  ${mae_change:,.4f}")
+    if verbose:
+        print(f"Mean MAE difference across all shuffles: ${(sum(tune_maes) / len(tune_maes)):,.4f}")
+    return tune_maes
