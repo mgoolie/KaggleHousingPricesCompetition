@@ -200,6 +200,50 @@ def build_pipeline(column_config, regressor) -> Pipeline:
     ])
     return model
 
+def build_hist_pipeline(column_config, regressor) -> Pipeline:
+    """Configures and build the pipelie"""
+
+    numeric_features = [feature for feature in column_config
+                        if
+                        (column_config[feature]["type"] == "discrete" or column_config[feature]["type"] == "continuous")
+                        and column_config[feature]["imputation"] is not None]
+    nominal_features = [feature for feature in column_config if column_config[feature]["type"] == "nominal"]
+    ordinal_features = [feature for feature in column_config if column_config[feature]["type"] == "ordinal"]
+    ordinal_features_orders = [column_config[feature]["order"] for feature in ordinal_features]
+
+    clean_transformer = Pipeline(steps=[
+        ("fill_absent_values", FunctionTransformer(fill_absent_values)),
+        ("clean_features", FunctionTransformer(clean_features)),
+    ])
+
+    numeric_transformer = Pipeline(steps=[
+        ("discrete_imputer", SimpleImputer(strategy="median"))
+    ])
+
+    nominal_transformer = Pipeline(steps=[
+        ("nominal_imputer", SimpleImputer(strategy="most_frequent")),
+        ("nominal_encoder", OneHotEncoder(drop=None, handle_unknown="ignore")),
+    ])
+    ordinal_transformer = Pipeline(steps=[
+        ("ordinal_imputer", SimpleImputer(strategy="most_frequent")),
+        ("ordinal_encoder", OrdinalEncoder(categories=ordinal_features_orders)),
+    ])
+    preprocessing = ColumnTransformer(
+        transformers=[
+            ("numeric", numeric_transformer, numeric_features),
+            ("nominal", nominal_transformer, nominal_features),
+            ("ordinal", ordinal_transformer, ordinal_features),
+        ],
+        remainder="passthrough",
+    )
+
+    model = Pipeline(steps=[
+        ("clean_transformer", clean_transformer),
+        ("preprocessing", preprocessing),
+        ("regressor", regressor),
+    ])
+    return model
+
 def create_cross_validations(random_states) -> dict:
     """Create folds for different seeds"""
     return {
@@ -255,13 +299,36 @@ def tune_parameter(model, X, y, run_id_base, cv_seed, cv, parameter:str, paramet
         #results[p]["model"] = candidate
     return results
 
-def compare_tuning_results(baseline_results, tune_results, column_title ="parameter"):
-    """Compare the result from the cross validation runs"""
-    for parameter_value, run in tune_results.items():
-        comparison_result = compare_cv_results(baseline_results, run)
-        comparison_result[column_title] = parameter_value
-        display(comparison_result)
-        print(f"{column_title}:{parameter_value} - Fold Mean Difference (Tune: ${run["mae"].mean():,.4f} - Baseline: ${baseline_results["mae"].mean():,.4f}):  ${comparison_result["mae_change"].mean():,.4f}")
+# def compare_tuning_results(baseline_results, tune_results, column_title ="parameter"):
+#     """Compare the result from the cross validation runs"""
+#     for parameter_value, run in tune_results.items():
+#         comparison_result = compare_cv_results(baseline_results, run)
+#         comparison_result[column_title] = parameter_value
+#         display(comparison_result)
+#         print(f"{column_title}:{parameter_value} - Fold Mean Difference (Tune: ${run["mae"].mean():,.4f} - Baseline: ${baseline_results["mae"].mean():,.4f}):  ${comparison_result["mae_change"].mean():,.4f}")
+
+def compare_tuning_results(
+    baseline_results,
+    tune_results,
+    column_title="parameter",
+    a_name="Baseline",
+    b_name="Candidate",
+):
+    """Compare matched CV folds. A negative B − A change favors B."""
+    baseline_mae = baseline_results["mae"].mean()
+
+    for parameter_value, candidate in tune_results.items():
+        comparison = compare_cv_results(baseline_results, candidate)
+        comparison[column_title] = parameter_value
+        display(comparison)
+
+        candidate_mae = candidate["mae"].mean()
+        mae_change = comparison["mae_change"].mean()
+
+        print(f"{column_title}={parameter_value}")
+        print(f"{a_name}: ${baseline_mae:,.4f}")
+        print(f"{b_name}: ${candidate_mae:,.4f}")
+        print(f"Mean MAE change ({b_name} − {a_name}): {mae_change:+,.4f} dollars")
 
 def run_data_shuffles(model:Pipeline, X:pd.DataFrame, y:pd.DataFrame, cross_validations: dict, results: dict, maes: list, params: dict | None, run_id: str,
                       verbose: bool = True) -> Pipeline:
@@ -422,9 +489,12 @@ def tune_feature(model, X, y, run_id_base, cross_validations, feature_to_remove:
 def compare_feature_tuning_results(baseline_results, tune_results, column_title ="parameter", verbose=True) -> list[Any]:
     """Compare tuning results without feature"""
     tune_maes = []
+
     for bl ,t in zip(baseline_results.values(), tune_results.values()):
     #for parameter_value, run in tune_results.items():
         comparison_result = compare_cv_results(bl, t)
+        bl_mae = bl["mae"].mean()
+        t_mae = t["mae"].mean()
         comparison_result[column_title] = column_title
         if verbose:
             display(comparison_result)
@@ -432,6 +502,10 @@ def compare_feature_tuning_results(baseline_results, tune_results, column_title 
         tune_maes.append(float(mae_change))
         if verbose:
             print(f"{column_title} - Fold Mean Difference (Tune: ${t["mae"].mean():,.4f} - Baseline: ${bl["mae"].mean():,.4f}):  ${mae_change:,.4f}")
+            print(f"Without {column_title}")
+            print(f"Baseline: ${bl_mae:,.4f}")
+            print(f"Tune: ${t_mae:,.4f}")
+            print(f"Mean MAE change (Tune − Baseline): {mae_change:+,.4f} dollars")
     if verbose:
         print(f"Mean MAE difference across all shuffles: ${(sum(tune_maes) / len(tune_maes)):,.4f}")
     return tune_maes
