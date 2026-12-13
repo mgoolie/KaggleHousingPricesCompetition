@@ -1,6 +1,7 @@
 from binascii import b2a_hex
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestRegressor
@@ -156,7 +157,7 @@ def create_column_configuration() -> dict:
     })
     return column_config
 
-def build_pipeline(column_config, regressor) -> Pipeline:
+def build_native_pipeline(column_config, regressor) -> Pipeline:
     """Configures and build the pipelie"""
 
     numeric_features = [feature for feature in column_config
@@ -176,22 +177,30 @@ def build_pipeline(column_config, regressor) -> Pipeline:
         ("discrete_imputer", SimpleImputer(strategy="median"))
     ])
 
-    nominal_transformer = Pipeline(steps=[
-        ("nominal_imputer", SimpleImputer(strategy="most_frequent")),
-        ("nominal_encoder", OneHotEncoder(drop=None, handle_unknown="ignore")),
-    ])
+    def as_categories(frame):
+        return frame.astype("category")
+
+    nominal_transformer = FunctionTransformer(
+        as_categories,
+        feature_names_out="one-to-one",
+    )
+
+    # nominal_transformer = Pipeline(steps=[
+    #     ("nominal_imputer", SimpleImputer(strategy="most_frequent")),
+    #     ("nominal_encoder", OneHotEncoder(drop=None, handle_unknown="ignore")),
+    # ])
     ordinal_transformer = Pipeline(steps=[
-        ("ordinal_imputer", SimpleImputer(strategy="most_frequent")),
-        ("ordinal_encoder", OrdinalEncoder(categories=ordinal_features_orders)),
+        #("ordinal_imputer", SimpleImputer(strategy="most_frequent")),
+        ("ordinal_encoder", OrdinalEncoder(categories=ordinal_features_orders, handle_unknown="use_encoded_value", unknown_value=np.nan)),
     ])
     preprocessing = ColumnTransformer(
         transformers=[
-            ("numeric", numeric_transformer, numeric_features),
+            #("numeric", numeric_transformer, numeric_features),
             ("nominal", nominal_transformer, nominal_features),
             ("ordinal", ordinal_transformer, ordinal_features),
         ],
         remainder="passthrough",
-    )
+    ).set_output(transform="pandas")
 
     model = Pipeline(steps=[
         ("clean_transformer", clean_transformer),
@@ -200,7 +209,7 @@ def build_pipeline(column_config, regressor) -> Pipeline:
     ])
     return model
 
-def build_hist_pipeline(column_config, regressor) -> Pipeline:
+def build_pipeline(column_config, regressor) -> Pipeline:
     """Configures and build the pipelie"""
 
     numeric_features = [feature for feature in column_config
