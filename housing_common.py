@@ -1,17 +1,21 @@
-from binascii import b2a_hex
-from typing import Any
+from copy import deepcopy
+from typing import Any,cast
 
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.model_selection import KFold, cross_val_score
+from sklearn.model_selection import (
+    KFold,
+    cross_val_score,
+    GridSearchCV,
+    RandomizedSearchCV,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, OrdinalEncoder
-from sklearn.base import clone
+from sklearn.base import clone, BaseEstimator, OneToOneFeatureMixin, TransformerMixin
 from IPython.display import display
-
 
 def fill_absent_values(X: pd.DataFrame) -> pd.DataFrame:
     """Fill the NAs with known values"""
@@ -157,6 +161,22 @@ def create_column_configuration() -> dict:
     })
     return column_config
 
+class TrainingCategories(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
+    def fit(self, X, y=None):
+        self.feature_names_in_ = X.columns.to_numpy()
+        self.n_features_in_ = X.shape[1]
+        self.categories_ = {
+            column: pd.Index(values.dropna().unique())
+            for column, values in X.items()
+        }
+        return self
+
+    def transform(self, X):
+        result = X.copy()
+        for column, categories in self.categories_.items():
+            result[column] = pd.Categorical(result[column], categories=categories)
+        return result
+
 def build_native_pipeline(column_config, regressor) -> Pipeline:
     """Configures and build the pipelie"""
 
@@ -177,13 +197,11 @@ def build_native_pipeline(column_config, regressor) -> Pipeline:
         ("discrete_imputer", SimpleImputer(strategy="median"))
     ])
 
-    def as_categories(frame):
-        return frame.astype("category")
+    # def as_categories(frame):
+    #     return frame.astype("category")
 
-    nominal_transformer = FunctionTransformer(
-        as_categories,
-        feature_names_out="one-to-one",
-    )
+    nominal_transformer = TrainingCategories()
+
 
     # nominal_transformer = Pipeline(steps=[
     #     ("nominal_imputer", SimpleImputer(strategy="most_frequent")),
@@ -253,10 +271,10 @@ def build_pipeline(column_config, regressor) -> Pipeline:
     ])
     return model
 
-def create_cross_validations(random_states) -> dict:
+def create_cross_validations(random_states, splits=5) -> dict:
     """Create folds for different seeds"""
     return {
-        seed: KFold(n_splits=5, shuffle=True, random_state=seed)
+        seed: KFold(n_splits=splits, shuffle=True, random_state=seed)
         for seed in random_states
     }
 
@@ -339,7 +357,7 @@ def compare_tuning_results(
         print(f"{b_name}: ${candidate_mae:,.4f}")
         print(f"Mean MAE change ({b_name} − {a_name}): {mae_change:+,.4f} dollars")
 
-def run_data_shuffles(model:Pipeline, X:pd.DataFrame, y:pd.DataFrame, cross_validations: dict, results: dict, maes: list, params: dict | None, run_id: str,
+def run_data_shuffles(model:Pipeline | TransformedTargetRegressor, X:pd.DataFrame, y:pd.DataFrame, cross_validations: dict, results: dict, maes: list, params: dict | None, run_id: str,
                       verbose: bool = True) -> Pipeline:
     """Run the data shuffles"""
 
@@ -518,3 +536,146 @@ def compare_feature_tuning_results(baseline_results, tune_results, column_title 
     if verbose:
         print(f"Mean MAE difference across all shuffles: ${(sum(tune_maes) / len(tune_maes)):,.4f}")
     return tune_maes
+
+#Borrowed from https://scikit-learn.org/stable/auto_examples/model_selection/plot_randomized_search.html#sphx-glr-auto-examples-model-selection-plot-randomized-search-py
+def report(results, splits, show_splits:bool =True, n_top=3):
+    """Report the top parameters for each search strategy."""
+    results = pd.DataFrame(results)
+    if "iter" in results:
+        results = results[results["iter"] == results["iter"].max()]
+
+    for rank, (_, candidate) in enumerate(
+            results.nlargest(n_top, "mean_test_score").iterrows(), start=1
+    ):
+        print(
+            "\n"
+            f"Model with rank: {rank}\n"
+            f"Mean validation score: "
+            f"{-candidate['mean_test_score']:.4f} "
+            f"(std: {candidate['std_test_score']:.4f})\n"
+            f"Parameters: {candidate['params']}\n"
+        )
+        if show_splits:
+            splits_df = pd.DataFrame()
+            for split in range(0, splits):
+                split_str = "split" + str(split) + "_test_score"
+                if split_str in candidate:
+                    splits_df["Split " + str(split  + 1)] = pd.Series(-candidate[split_str])
+
+            display(splits_df)
+
+def run_randomized_sweep(
+    model: Pipeline,
+    cv: dict,
+    search_seed: int,
+    X: pd.DataFrame,
+    y: pd.DataFrame,
+    run_id: str,
+    param_distributions: list[dict],
+    n_iter: int,
+    tuning_results: dict,
+    *,
+    data_label: str,
+    n_jobs: int=4,
+):
+    search = RandomizedSearchCV(
+        clone(model),
+        param_distributions=param_distributions,
+        n_iter=n_iter,
+        scoring="neg_mean_absolute_error",
+        cv=cv,
+        random_state=search_seed,
+        n_jobs=n_jobs,
+        error_score="raise",
+    )
+    search.fit(X, y)
+
+    tuning_results[run_id] = {
+        "param_distributions": deepcopy(param_distributions),
+        "regressor_params": model.named_steps["regressor"].get_params(),
+        "search_seed": search_seed,
+        "cv_seed": getattr(cv, "random_state", None),
+        "data": data_label,
+        "n_iter": n_iter,
+        "cv_results": pd.DataFrame(search.cv_results_),
+    }
+    return search
+
+def run_grid_sweep(
+    model: Pipeline,
+    cv: KFold,
+    X: pd.DataFrame,
+    y: pd.Series,
+    run_id: str,
+    param_grid: dict | list[dict],
+    tuning_results: dict,
+    *,
+    data_label: str,
+    n_jobs: int = 4,
+) -> GridSearchCV:
+    search = GridSearchCV(
+        clone(model),
+        param_grid=param_grid,
+        scoring="neg_mean_absolute_error",
+        cv=cv,
+        n_jobs=n_jobs,
+        error_score="raise",
+    )
+    search.fit(X, y)
+
+    tuning_results[run_id] = {
+        "param_grid": deepcopy(param_grid),
+        "regressor_params": model.named_steps["regressor"].get_params(),
+        "cv_seed": getattr(cv, "random_state", None),
+        "data": data_label,
+        "cv_results": pd.DataFrame(search.cv_results_),
+    }
+    return search
+
+def make_transformed_target_model(
+    model: Pipeline,
+   params: dict | None = None,
+) -> Pipeline | TransformedTargetRegressor:
+    log_model = clone(model)
+    if params:
+        log_model.set_params(**params)
+    return TransformedTargetRegressor(
+        regressor=log_model,
+        func=np.log1p,
+        inverse_func=np.expm1,
+    )
+
+def compare_ys(
+    model: Pipeline,
+    X: pd.DataFrame,
+    y: pd.Series,
+    best_params: dict,
+    cv:KFold,
+):
+    dollar_model = clone(model).set_params(**best_params)
+
+    # log_model = TransformedTargetRegressor(
+    #     regressor=clone(dollar_model),
+    #     func=np.log1p,
+    #     inverse_func=np.expm1,
+    # )
+    log_model = make_transformed_target_model(dollar_model, None)
+
+    folds = list(cv.split(X, y))
+
+    dollar_mae = -cross_val_score(
+        dollar_model, X, y, cv=folds, scoring="neg_mean_absolute_error"
+    )
+    log_mae = -cross_val_score(
+        log_model, X, y, cv=folds, scoring="neg_mean_absolute_error"
+    )
+
+    comparison = pd.DataFrame({
+        "fold": range(1, len(folds) + 1),
+        "dollar_target_mae": dollar_mae,
+        "log_target_mae": log_mae,
+        "mae_change": log_mae - dollar_mae,
+    })
+
+    display(comparison)
+    print(f"Mean MAE change: ${comparison['mae_change'].mean():,.4f}")
